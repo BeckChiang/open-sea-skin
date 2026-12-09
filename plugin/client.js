@@ -1728,8 +1728,8 @@ body:not([data-ds-dark-theme]) #${IDS.button}.active { color:#0a4f4d; border-col
       }
     };
 
-    const mountOcean = () => {
-      const root = document.body || document.documentElement;
+    const mountOcean = (hostRoot) => {
+      const root = hostRoot || document.body || document.documentElement;
       if (!root || document.getElementById(IDS.frame)) return false;
       const frame = document.createElement('iframe');
       const query = new URLSearchParams({
@@ -2442,6 +2442,35 @@ ${switchRow(pid('resize-debounce'), 'resizeDebounce')}
       ownsSurface = false;
     };
 
+    // 托管模式（@beckchiang/dsh-skin-manager 在场）下，海面由管理器决定开关，
+    // 本皮肤只保留自己的参数面板；独立模式（无管理器）完全不受影响。
+    const hosted = Boolean(options.hosted);
+    let hostedMode = hosted;
+    let hostedActive = false;
+
+    const teardownSurface = () => {
+      // Tear down only the ocean surface (frame + glass), keeping the
+      // button/panel so the skin can be re-enabled from the same page.
+      stopWaveEngine();
+      if (glassTimer) window.clearInterval(glassTimer);
+      glassTimer = 0;
+      if (ownsSurface) {
+        document.getElementById(IDS.frame)?.remove();
+        document.getElementById(IDS.glass)?.remove();
+        ownsSurface = false;
+      }
+    };
+
+    // Remove the button + panel entirely. Hosted mode uses this when the skin
+    // manager deactivates the skin: the ocean's own entry point must not stay
+    // on screen while the manager says the skin is off (2026-12-09 report).
+    const unmountUi = () => {
+      try {
+        document.getElementById(IDS.panel)?.remove();
+        document.getElementById(IDS.button)?.remove();
+      } catch { /* nothing mounted */ }
+    };
+
     const applyEnabled = () => {
       // The button/panel are the only way back in: mount the UI entry
       // regardless of enabled state, so a skin that starts disabled (or on a
@@ -2455,18 +2484,24 @@ ${switchRow(pid('resize-debounce'), 'resizeDebounce')}
           console.warn('[Open Sea Skin] Panel failed to mount.', error);
         }
       };
+      if (hostedMode) {
+        // 托管：面板只在管理器说「这套皮肤正在生效」时才挂。管理器关闭皮肤后
+        // 连按钮一起收走，否则页面右下角会留下一个说「已启动」的入口。
+        if (!hostedActive) {
+          unmountUi();
+          return;
+        }
+        mountPanel();
+        // 启停由管理器负责：面板里的「启用海洋皮肤」开关在托管模式下隐藏，
+        // 避免两处开关互相打架。
+        const box = document.getElementById(pid('enabled'));
+        const row = box && box.closest('.oss-row');
+        if (row) row.style.display = 'none';
+        return;
+      }
       if (!state.enabled) {
         mountPanel();
-        // Tear down only the ocean surface (frame + glass), keeping the
-        // button/panel so the skin can be re-enabled from the same page.
-        stopWaveEngine();
-        if (glassTimer) window.clearInterval(glassTimer);
-        glassTimer = 0;
-        if (ownsSurface) {
-          document.getElementById(IDS.frame)?.remove();
-          document.getElementById(IDS.glass)?.remove();
-          ownsSurface = false;
-        }
+        teardownSurface();
         return;
       }
       // The extension and both native paths intentionally share the same ids.
@@ -2517,12 +2552,68 @@ ${switchRow(pid('resize-debounce'), 'resizeDebounce')}
       }
     };
 
+    // 托管模式对外 API：管理器 mount()/destroy()/setMode() 走这三个。
+    // 海面挂进管理器提供的 stage（与独立模式同一个 iframe、同一套 id）。
+    const setHostedEnabled = (value, hostRoot) => {
+      const next = Boolean(value);
+      hostedActive = next;
+      if (!next) {
+        teardownSurface();
+        unmountUi();
+        return false;
+      }
+      if (document.getElementById(IDS.frame)) {
+        applyEnabled();
+        return true;
+      }
+      const mounted = mountOcean(hostRoot || document.body);
+      applyEnabled();
+      return mounted;
+    };
+
+    // 管理器晚于本皮肤加载时（顺序不定）切进托管模式：先拆掉自己挂的海面，
+    // 避免两套背景重叠，之后由管理器决定何时 mount()。
+    const setHosted = (value) => {
+      hostedMode = Boolean(value);
+      if (hostedMode) {
+        hostedActive = false;
+        teardownSurface();
+        unmountUi();
+      } else {
+        // 退回独立模式：把自带入口还回去，行为与没有管理器时一致。
+        applyEnabled();
+      }
+    };
+
+    const applyPowerMode = (mode) => {
+      // 三档映射到海面自己的「性能模式」：low 关毛玻璃与额外采样，其余保持原样。
+      const perf = mode === 'low';
+      if (state.perf === perf) return true;
+      void save({ perf });
+      applyEnabled();
+      try {
+        updateGlass();
+        postSun();
+        postGlass();
+        postToOcean();
+      } catch { /* 首帧之前调用是安全的空操作 */ }
+      return true;
+    };
+
     const stop = () => {
       unmount();
       while (controllerCleanups.length > 0) controllerCleanups.pop()();
     };
 
-    return Object.freeze({ start, stop, getState: () => ({ ...state }) });
+    return Object.freeze({
+      start,
+      stop,
+      getState: () => ({ ...state }),
+      setHostedEnabled,
+      setHosted,
+      applyPowerMode,
+      isHostedActive: () => hostedActive,
+    });
   }
 
   global.OpenSeaSkinCore = Object.freeze({ createController, DEFAULTS, IDS });
@@ -2736,6 +2827,8 @@ ${switchRow(pid('resize-debounce'), 'resizeDebounce')}
 
     const controller = globalThis.OpenSeaSkinCore.createController({
       assetUrl: (path) => '/open-sea-skin/' + path,
+      // 有皮肤管理器时进入托管模式：只挂参数面板，海面等管理器调 mount()。
+      hosted: Boolean(globalThis.__DSHSkinHost),
       storage: {
         get: async (defaults) => {
           const loaded = {};
@@ -2766,8 +2859,55 @@ ${switchRow(pid('resize-debounce'), 'resizeDebounce')}
     }
     globalThis.__openSeaSkinController = controller;
     void controller.start();
+
+    // 托管模式的注册：管理器在场就登记一份适配器（id 固定 open-sea），
+    // 挂载/销毁/切档交给它；管理器晚加载时靠 dsh-skin-host-ready 补登记。
+    let disposeHosted = null;
+    let hostedListener = null;
+    const registerHosted = () => {
+      const host = globalThis.__DSHSkinHost;
+      if (!host || typeof host.register !== 'function' || disposeHosted) return;
+      try {
+        // 先切托管（拆掉独立模式下已挂的海面），再登记，避免重叠。
+        controller.setHosted(true);
+        disposeHosted = host.register({
+          id: 'open-sea',
+          name: '海洋',
+          version: '2.2.1',
+          provider: 'open-sea-skin-dsh',
+          capabilities: { powerModes: ['full', 'balanced', 'low'] },
+          mount(stage) {
+            controller.setHostedEnabled(true, stage);
+            return {
+              setMode(mode) {
+                controller.applyPowerMode(mode);
+              },
+              destroy() {
+                controller.setHostedEnabled(false);
+              },
+            };
+          },
+        });
+      } catch (error) {
+        console.warn('[open-sea-skin] hosted adapter registration failed', error);
+        disposeHosted = null;
+      }
+    };
+    registerHosted();
+    if (typeof globalThis.addEventListener === 'function') {
+      hostedListener = () => registerHosted();
+      globalThis.addEventListener('dsh-skin-host-ready', hostedListener);
+    }
     ctx.effect(() => () => {
       if (globalThis.__openSeaSkinController === controller) globalThis.__openSeaSkinController = null;
+      if (hostedListener && typeof globalThis.removeEventListener === 'function') {
+        try { globalThis.removeEventListener('dsh-skin-host-ready', hostedListener); } catch { /* 忽略 */ }
+      }
+      if (typeof disposeHosted === 'function') {
+        try { disposeHosted(); } catch { /* 管理器可能已卸载 */ }
+      }
+      hostedListener = null;
+      disposeHosted = null;
       controller.stop();
     }, 'open-sea-skin: browser surface');
 
